@@ -2,11 +2,14 @@ import asyncio
 import json
 import logging
 import secrets
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
-from aiohttp import ClientSession, ClientWebSocketResponse, WSMsgType
+from aiohttp import ClientError, ClientSession, ClientWebSocketResponse, WSMsgType
 
 _LOGGER = logging.getLogger(__name__)
+
+RECONNECT_MIN_DELAY = 1.0
+RECONNECT_MAX_DELAY = 60.0
 
 
 class SimplexWsError(Exception):
@@ -38,43 +41,108 @@ class SimplexWsClient:
         self._pending: dict[str, asyncio.Future] = {}
         self._events: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
         self._reader_task: Optional[asyncio.Task] = None
+        self._reconnect_task: Optional[asyncio.Task] = None
+        self._closing = False
+        self._listeners: list[Callable[[bool], None]] = []
+
+    @property
+    def connected(self) -> bool:
+        return self._ws is not None and not self._ws.closed
+
+    def add_connection_listener(self, listener: Callable[[bool], None]) -> Callable[[], None]:
+        """Register a callback invoked with the new state when the connection goes up or down."""
+        self._listeners.append(listener)
+
+        def _remove() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return _remove
+
+    def _notify_listeners(self) -> None:
+        state = self.connected
+        for listener in list(self._listeners):
+            try:
+                listener(state)
+            except Exception:
+                _LOGGER.exception("Connection listener failed")
 
     async def connect(self) -> None:
+        self._closing = False
         if self._session is None:
             self._session = ClientSession()
         self._ws = await self._session.ws_connect(self._url, heartbeat=20)
         self._reader_task = self._loop.create_task(self._reader())
 
     async def close(self) -> None:
+        self._closing = True
+        if self._reconnect_task:
+            self._reconnect_task.cancel()
         if self._reader_task:
             self._reader_task.cancel()
         if self._ws and not self._ws.closed:
             await self._ws.close()
         if self._session:
             await self._session.close()
+        self._fail_pending("WebSocket client closed")
+
+    def _fail_pending(self, message: str) -> None:
+        pending, self._pending = self._pending, {}
+        for fut in pending.values():
+            if not fut.done():
+                fut.set_exception(SimplexWsError(message, reason="connection_lost"))
 
     async def _reader(self) -> None:
         assert self._ws is not None
-        async for msg in self._ws:
-            if msg.type == WSMsgType.TEXT:
-                try:
-                    data = json.loads(msg.data)
-                except Exception:
-                    _LOGGER.warning("WS reader received non-JSON payload: %s", msg.data)
-                    continue
-                corr = data.get("corrId")
-                if corr and corr in self._pending:
-                    fut = self._pending.pop(corr)
-                    if not fut.done():
-                        fut.set_result(data)
-                else:
-                    # Uncorrelated message: push to events (errors or async events)
-                    await self._events.put(data)
-            elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
-                _LOGGER.debug("WS reader terminating: %s", msg.type)
-                break
+        try:
+            async for msg in self._ws:
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                    except Exception:
+                        _LOGGER.warning("WS reader received non-JSON payload: %s", msg.data)
+                        continue
+                    corr = data.get("corrId")
+                    if corr and corr in self._pending:
+                        fut = self._pending.pop(corr)
+                        if not fut.done():
+                            fut.set_result(data)
+                    else:
+                        # Uncorrelated message: push to events (errors or async events)
+                        await self._events.put(data)
+                elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                    _LOGGER.debug("WS reader terminating: %s", msg.type)
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.debug("WS reader error: %s", exc)
+        if self._closing:
+            return
+        _LOGGER.warning("Connection to SimpleX websocket at %s lost, reconnecting", self._url)
+        if self._ws is not None and not self._ws.closed:
+            await self._ws.close()
+        self._fail_pending("WebSocket connection lost")
+        self._notify_listeners()
+        self._reconnect_task = self._loop.create_task(self._reconnect())
+
+    async def _reconnect(self) -> None:
+        delay = RECONNECT_MIN_DELAY
+        while not self._closing:
+            await asyncio.sleep(delay)
+            try:
+                await self.connect()
+            except (OSError, ClientError, asyncio.TimeoutError) as exc:
+                _LOGGER.debug("Reconnect to %s failed: %s; retrying in %ss", self._url, exc, delay)
+                delay = min(delay * 2, RECONNECT_MAX_DELAY)
+                continue
+            _LOGGER.info("Reconnected to SimpleX websocket at %s", self._url)
+            self._notify_listeners()
+            return
 
     async def _rpc_cmd(self, cmd: str, timeout: float = 30.0) -> Dict[str, Any]:
+        if not self.connected:
+            raise SimplexWsError("Not connected to the SimpleX websocket", reason="not_connected", payload={"cmd": cmd})
         assert self._ws is not None
         corr = secrets.token_hex(8)
         payload = {"corrId": corr, "cmd": cmd}
@@ -90,7 +158,11 @@ class SimplexWsClient:
                 safe_cmd = parts[0] + " " + f"{link[:8]}…<redacted>…{link[-6:]}"
         _LOGGER.debug("_rpc_cmd: start cmd=%s corr=%s timeout=%.1fs", safe_cmd, corr, timeout)
         _LOGGER.debug("WS -> %s", {"corrId": corr, "cmd": safe_cmd})
-        await self._ws.send_str(json.dumps(payload))
+        try:
+            await self._ws.send_str(json.dumps(payload))
+        except (ConnectionError, ClientError) as exc:
+            self._pending.pop(corr, None)
+            raise SimplexWsError(f"WebSocket connection error: {exc}", reason="connection_error", payload={"cmd": cmd}) from exc
 
         try:
             # Wait either for direct response or for immediate error event without corrId
@@ -119,7 +191,12 @@ class SimplexWsClient:
                     raise
         except asyncio.TimeoutError as exc:
             _LOGGER.debug("_rpc_cmd: timeout after %.1fs for corr=%s", timeout, corr)
+            self._pending.pop(corr, None)
             raise SimplexWsTimeoutError("WebSocket RPC timed out", payload={"cmd": cmd}) from exc
+        except SimplexWsError:
+            # Command error or connection lost while waiting (future failed by the reader)
+            self._pending.pop(corr, None)
+            raise
         except asyncio.CancelledError:
             _LOGGER.debug("_rpc_cmd: cancelled for corr=%s", corr)
             # Clean up pending future
