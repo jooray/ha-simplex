@@ -6,11 +6,13 @@ from typing import Any
 
 from homeassistant.components.notify import NotifyEntity, NotifyEntityFeature
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 
 from .const import DOMAIN, CONF_TARGETS
+from .websocket_client import SimplexWsClient, SimplexWsError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -91,6 +93,7 @@ class SimplexNotifyEntity(NotifyEntity):
             self._attr_unique_id = f"{DOMAIN}_{config_entry.entry_id}"
 
         self._attr_supported_features = NotifyEntityFeature.TITLE
+        self._attr_should_poll = False
 
         # Device info for grouping entities
         self._attr_device_info = DeviceInfo(
@@ -101,52 +104,76 @@ class SimplexNotifyEntity(NotifyEntity):
             entry_type=DeviceEntryType.SERVICE,
         )
 
+    def _client(self) -> SimplexWsClient | None:
+        entry_data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
+        return entry_data.get("client") if entry_data else None
+
+    @property
+    def available(self) -> bool:
+        """Entity is available only while the WebSocket is connected."""
+        client = self._client()
+        return client is not None and client.connected
+
+    async def async_added_to_hass(self) -> None:
+        """Track the WebSocket connection state."""
+        await super().async_added_to_hass()
+        client = self._client()
+        if client is not None:
+            self.async_on_remove(
+                client.add_connection_listener(lambda _connected: self.async_write_ha_state())
+            )
+
     async def async_send_message(self, message: str, title: str | None = None) -> None:
         """Send a message via Simplex."""
-        domain_data = self.hass.data.get(DOMAIN, {})
-        entry_data = domain_data.get(self.config_entry.entry_id)
-
-        if not entry_data:
-            _LOGGER.error("Simplex integration data not found")
-            return
-
-        websocket_client = entry_data.get("client")
+        websocket_client = self._client()
         if not websocket_client:
-            _LOGGER.error("Simplex WebSocket client not available")
-            return
+            raise HomeAssistantError("SimpleX WebSocket client not available")
 
         # Build message with optional title
         full_message = message
         if title:
             full_message = f"{title}: {message}"
 
+        aliases = self.config_entry.options.get(CONF_TARGETS, {})
+
         # Send to specific alias or all aliases
         if self.alias_id:
             # Send to specific alias - get the chat_ref from the targets configuration
-            aliases = self.config_entry.options.get(CONF_TARGETS, {})
             alias_data = aliases.get(self.alias_id, {})
             chat_ref = alias_data.get("chat_ref")
 
             if not chat_ref:
-                _LOGGER.error("No chat_ref found for alias %s", self.alias_name)
-                return
+                raise HomeAssistantError(f"No chat_ref configured for SimpleX alias {self.alias_name}")
 
             try:
                 await websocket_client.send_text(chat_ref, full_message)
-                _LOGGER.debug("Sent message to alias %s (%s) at %s", self.alias_name, self.alias_id, chat_ref)
-            except Exception as err:
-                _LOGGER.error("Failed to send message to alias %s: %s", self.alias_name, err)
-        else:
-            # Send to all configured aliases
-            aliases = self.config_entry.options.get(CONF_TARGETS, {})
-            for alias_id, alias_data in aliases.items():
-                chat_ref = alias_data.get("chat_ref")
-                if not chat_ref:
-                    _LOGGER.warning("No chat_ref found for alias %s, skipping", alias_id)
-                    continue
+            except SimplexWsError as err:
+                raise HomeAssistantError(
+                    f"Failed to send SimpleX message to {self.alias_name}: {err}"
+                ) from err
+            _LOGGER.debug("Sent message to alias %s (%s) at %s", self.alias_name, self.alias_id, chat_ref)
+            return
 
-                try:
-                    await websocket_client.send_text(chat_ref, full_message)
-                    _LOGGER.debug("Sent message to alias %s at %s", alias_id, chat_ref)
-                except Exception as err:
-                    _LOGGER.error("Failed to send message to alias %s: %s", alias_id, err)
+        # Send to all configured aliases; collect failures so the others still get the message
+        if not aliases:
+            raise HomeAssistantError("No SimpleX aliases configured")
+
+        failures: list[str] = []
+        for alias_id, alias_data in aliases.items():
+            name = alias_data.get("name", alias_id)
+            chat_ref = alias_data.get("chat_ref")
+            if not chat_ref:
+                failures.append(f"{name}: no chat_ref configured")
+                continue
+
+            try:
+                await websocket_client.send_text(chat_ref, full_message)
+                _LOGGER.debug("Sent message to alias %s at %s", alias_id, chat_ref)
+            except SimplexWsError as err:
+                failures.append(f"{name}: {err}")
+
+        if failures:
+            raise HomeAssistantError(
+                f"Failed to send SimpleX message to {len(failures)} of {len(aliases)} aliases: "
+                + "; ".join(failures)
+            )
