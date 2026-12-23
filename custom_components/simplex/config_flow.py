@@ -25,6 +25,7 @@ from .websocket_client import (
     SimplexWsClient,
     SimplexWsError,
     SimplexWsTimeoutError,
+    is_invite_link,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -94,19 +95,8 @@ class OptionsFlowHandler(OptionsFlowWithReload):
                 errors["invite_link"] = "required"
             else:
                 # Basic link sanity check to fail fast before contacting server
-                try:
-                    normalized = link.strip()
-                    is_probably_simplex = (
-                        normalized.startswith("http") and "simplex" in normalized
-                    ) or normalized.startswith("simplex:")
-                    if not is_probably_simplex or "#" not in normalized:
-                        errors["base"] = "invite_invalid"
-                        raise ValueError("Invite link format invalid")
-                except Exception:
-                    # If invalid, fall through to show the form with errors
-                    pass
-
-                if errors:
+                if not is_invite_link(link):
+                    errors["base"] = "invite_invalid"
                     return self.async_show_form(
                         step_id="init",
                         data_schema=vol.Schema(

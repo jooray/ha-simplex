@@ -3,6 +3,7 @@ import json
 import logging
 import secrets
 from typing import Any, Callable, Dict, Optional
+from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientWebSocketResponse, WSMsgType
 
@@ -10,6 +11,29 @@ _LOGGER = logging.getLogger(__name__)
 
 RECONNECT_MIN_DELAY = 1.0
 RECONNECT_MAX_DELAY = 60.0
+
+# The CLI reports everything that happens in the profile (every incoming message
+# too), but only accept_invite_link() reads these events. Keep the newest few.
+EVENT_BUFFER_SIZE = 200
+
+# Last path segment of a SimpleX link: the short forms (/i, /a, /c, /g) and the
+# long ones. A short link carries the host of the SMP server, which can be anyone's.
+INVITE_LINK_PATHS = {"i", "a", "c", "g", "invitation", "contact"}
+
+
+def is_invite_link(link: str) -> bool:
+    """Whether the text looks like a SimpleX link, before it is sent to the server."""
+    try:
+        parts = urlsplit(link.strip())
+    except ValueError:
+        return False
+    if not parts.fragment:
+        return False
+    if parts.scheme == "simplex":
+        return True
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return False
+    return "simplex" in parts.netloc or parts.path.rstrip("/").rsplit("/", 1)[-1] in INVITE_LINK_PATHS
 
 
 class SimplexWsError(Exception):
@@ -39,10 +63,12 @@ class SimplexWsClient:
         self._session: Optional[ClientSession] = None
         self._ws: Optional[ClientWebSocketResponse] = None
         self._pending: dict[str, asyncio.Future] = {}
-        self._events: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
+        self._events: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=EVENT_BUFFER_SIZE)
         self._reader_task: Optional[asyncio.Task] = None
         self._reconnect_task: Optional[asyncio.Task] = None
         self._closing = False
+        # Accepting reads the shared events, so two links are opened one after the other.
+        self._accept_lock = asyncio.Lock()
         self._listeners: list[Callable[[bool], None]] = []
 
     @property
@@ -92,6 +118,16 @@ class SimplexWsClient:
             if not fut.done():
                 fut.set_exception(SimplexWsError(message, reason="connection_lost"))
 
+    def _push_event(self, data: Dict[str, Any]) -> None:
+        """Queue an event, dropping the oldest one when the buffer is full."""
+        while self._events.full():
+            self._events.get_nowait()
+        self._events.put_nowait(data)
+
+    def _drop_events(self) -> None:
+        while not self._events.empty():
+            self._events.get_nowait()
+
     async def _reader(self) -> None:
         assert self._ws is not None
         try:
@@ -109,7 +145,7 @@ class SimplexWsClient:
                             fut.set_result(data)
                     else:
                         # Uncorrelated message: push to events (errors or async events)
-                        await self._events.put(data)
+                        self._push_event(data)
                 elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
                     _LOGGER.debug("WS reader terminating: %s", msg.type)
                     break
@@ -183,7 +219,7 @@ class SimplexWsClient:
                             _LOGGER.debug("_rpc_cmd: found async chatCmdError during timeout, raising")
                             raise self._convert_chat_cmd_error(resp)
                         # Not an error event, put it back
-                        await self._events.put(evt)
+                        self._push_event(evt)
                         _LOGGER.debug("_rpc_cmd: re-queued unrelated async event during wait")
                     except asyncio.QueueEmpty:
                         pass
@@ -254,6 +290,11 @@ class SimplexWsClient:
         return None
 
     async def accept_invite_link(self, link: str, timeout: float = 60.0) -> Dict[str, Any]:
+        """Connect via a SimpleX link, one at a time. See _accept_invite_link()."""
+        async with self._accept_lock:
+            return await self._accept_invite_link(link, timeout)
+
+    async def _accept_invite_link(self, link: str, timeout: float) -> Dict[str, Any]:
         """Connect via a SimpleX link string and return a ChatRef when ready.
 
         Returns: { "chat_ref": "@<contactId>"|"#<groupId>", "initial": {...}, "event": {...}? }
@@ -269,6 +310,10 @@ class SimplexWsClient:
                 return "…<redacted>"
 
         _LOGGER.debug("accept_invite_link: start link=%s timeout=%.1fs", _safe_link_for_log(link), timeout)
+        # Events from before this link was opened belong to other contacts: a
+        # contactConnected left over from an earlier one would give this alias
+        # their chat, and its messages would go to the wrong person.
+        self._drop_events()
         # Kick off connection via active user profile
         initial = await self._rpc_cmd(f"/connect {link}", timeout=timeout)
         _LOGGER.debug("accept_invite_link: initial response type=%s payload=%s", initial.get("type"), initial)
